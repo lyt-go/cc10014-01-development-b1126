@@ -14,6 +14,8 @@ class BaseModuleService:
     MODULE = ""
     ENTITY = ""
     LIST_FIELDS: list[str] = []
+    # 可选扩展字段：登记时允许写入，但不作为必填项，也不参与列表检索。
+    EXTRA_FIELDS: list[str] = []
     REQUIRED_FIELDS: list[str] = []
     STATUS_ORDER: list[str] = []
     ACTION_RULES: dict[str, str] = {}
@@ -31,6 +33,28 @@ class BaseModuleService:
     ) -> list[dict]:
         """动作执行后的跨模块副作用。返回受影响的联动条目列表。"""
         return []
+
+    def action_resource_keys(
+        self, entry_id: int, action: str, entry: dict[str, Any]
+    ) -> list[str]:
+        """动作需要额外占用的跨模块资源键。
+
+        同一开工流程（工序名称+施工区域）的核验与签认必须串行，
+        这样交底补签和排期发布并发时只会产生一份核验结论。
+        """
+        return []
+
+    def action_success_message(
+        self, entry_id: int, action: str, entry: dict[str, Any], default: str
+    ) -> str:
+        """动作成功时返回给调用方的说明，默认沿用通用文案。"""
+        return default
+
+    def action_idempotent_message(
+        self, entry_id: int, action: str, entry: dict[str, Any], default: str
+    ) -> str:
+        """动作命中幂等窗口时返回给调用方的说明，默认沿用通用文案。"""
+        return default
 
     # ── 基础 CRUD ──
     def list_entries(
@@ -71,6 +95,9 @@ class BaseModuleService:
         rows = store.rows(self.MODULE)
         entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
         entry.update({field: values.get(field) for field in self.LIST_FIELDS})
+        for field in self.EXTRA_FIELDS:
+            if values.get(field) not in (None, ""):
+                entry[field] = values.get(field)
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
@@ -83,7 +110,8 @@ class BaseModuleService:
         if store.check_idempotent(self.MODULE, entry_id, action):
             entry = store.find(self.MODULE, entry_id)
             if entry:
-                return entry, f"操作「{action}」已执行过，当前状态：{entry.get('status', '')}"
+                default = f"操作「{action}」已执行过，当前状态：{entry.get('status', '')}"
+                return entry, self.action_idempotent_message(entry_id, action, entry, default)
             return None, "操作已执行但记录可能已变更"
 
         entry = store.find(self.MODULE, entry_id)
@@ -94,17 +122,25 @@ class BaseModuleService:
         if target is None:
             return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
 
-        # 跨模块前置校验
-        passed, reason = self.cross_module_verify(entry_id, action, entry)
-        if not passed:
-            return None, reason
-
-        # 获取资源锁
-        resource_key = f"{self.MODULE}:{entry_id}"
-        if not store.acquire_resource(resource_key):
-            return None, "资源正在被其他操作处理，请稍后重试"
+        # 获取资源锁：本记录 + 动作声明的跨模块共享资源，按固定顺序加锁避免死锁
+        resource_keys = [f"{self.MODULE}:{entry_id}", *self.action_resource_keys(entry_id, action, entry)]
+        acquired: list[str] = []
+        for resource_key in sorted(set(resource_keys)):
+            if not store.acquire_resource(resource_key):
+                for held in reversed(acquired):
+                    store.release_resource(held)
+                return None, "资源正在被其他操作处理，请稍后重试"
+            acquired.append(resource_key)
 
         try:
+            # 拿到锁后再做一次幂等检查和前置校验：并发请求可能已在等待期间完成
+            if store.check_idempotent(self.MODULE, entry_id, action):
+                default = f"操作「{action}」已执行过，当前状态：{entry.get('status', '')}"
+                return entry, self.action_idempotent_message(entry_id, action, entry, default)
+            passed, reason = self.cross_module_verify(entry_id, action, entry)
+            if not passed:
+                return None, reason
+
             entry["status"] = target
             entry["pending"] = target != self.STATUS_ORDER[-1]
             entry["abnormal"] = action in self.NEGATIVE_ACTIONS
@@ -114,9 +150,11 @@ class BaseModuleService:
 
             # 标记幂等
             store.mark_idempotent(self.MODULE, entry_id, action)
-            return entry, f"{self.ENTITY}已{action}"
+            return entry, self.action_success_message(
+                entry_id, action, entry, f"{self.ENTITY}已{action}")
         finally:
-            store.release_resource(resource_key)
+            for held in reversed(acquired):
+                store.release_resource(held)
 
     def domain_snapshot(self) -> dict[str, Any]:
         """返回本模块的状态统计与业务对象，供其他模块读取。"""

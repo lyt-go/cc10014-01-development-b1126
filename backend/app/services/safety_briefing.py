@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.start_work_obstacle import obstacle_service
 from app.store import store
 
 
@@ -11,11 +12,17 @@ class SafetyBriefingService(BaseModuleService):
     MODULE = "safety_briefing"
     ENTITY = "交底记录"
     OPERATION_TERM = "执行交底"
-    LIST_FIELDS = ["交底工序", "危险源", "防护措施", "应急方案", "交底人", "接受人", "交底日期", "备注说明"]
+    LIST_FIELDS = ["交底工序", "施工区域", "危险源", "防护措施", "应急方案", "交底人", "接受人", "交底日期", "备注说明"]
     REQUIRED_FIELDS = ["交底工序", "危险源", "防护措施"]
     STATUS_ORDER = ["待交底", "已交底", "已签认", "已过期"]
     ACTION_RULES = {"执行交底": "已交底", "签认确认": "已签认", "重新交底": "已交底"}
     NEGATIVE_ACTIONS = []
+
+    def action_resource_keys(self, entry_id: int, action: str, entry: dict[str, Any]) -> list[str]:
+        if action == "签认确认":
+            process = str(entry.get("交底工序") or "").strip()
+            return [f"开工流程:{process}"] if process else []
+        return []
 
     def cross_module_verify(
         self, entry_id: int, action: str, entry: dict[str, Any]
@@ -40,6 +47,8 @@ class SafetyBriefingService(BaseModuleService):
         effects = []
         if action == "签认确认":
             process = entry.get("交底工序", "")
+            # 签认后办结关联开工补交底事项，并同步排期开工待办
+            effects.extend(obstacle_service.on_briefing_signed(entry))
             # 签认后解锁关联排期可发布
             for sched in store.rows("construction_schedule"):
                 if sched.get("计划工序", "") == process and sched.get("status") == "编制中":

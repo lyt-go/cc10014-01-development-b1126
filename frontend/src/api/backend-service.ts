@@ -1,14 +1,16 @@
 import { request } from './client'
 import { moduleMeta } from '@/data/modules'
 import type { ActionResult, EntryRow, OverviewResult, PageResult } from '@/data/types'
+import type { Checklist, ReleaseReview } from '@/domain/startWorkObstacle'
 
 export { moduleMeta }
 
 export async function listEntries(
   key: string,
   filters: Record<string, string> = {},
+  size = 200,
 ): Promise<PageResult> {
-  const query = new URLSearchParams(filters).toString()
+  const query = new URLSearchParams({ ...filters, size: String(size) }).toString()
   const response = await request(`/api/${key}?${query}`)
   if (!response.ok) throw new Error('业务数据读取失败')
   return await response.json()
@@ -80,5 +82,43 @@ export async function fetchDependentStatus(
 export async function fetchDependencyGraph(): Promise<{ nodes: unknown[]; edges: unknown[] }> {
   const response = await request('/api/cross-module/dependency-graph')
   if (!response.ok) throw new Error('依赖图加载失败')
+  return await response.json()
+}
+
+export async function fetchStartWorkChecklist(
+  process: string,
+  region?: string,
+): Promise<Checklist> {
+  const query = new URLSearchParams({ 工序名称: process })
+  if (region) query.set('施工区域', region)
+  const response = await request(`/api/start-work/checklist?${query.toString()}`)
+  if (!response.ok) throw new Error('开工清单读取失败')
+  return await response.json()
+}
+
+export async function fetchStartWorkChecklistByEntry(entryId: number): Promise<Checklist> {
+  const response = await request(`/api/start-work/checklist/${entryId}`)
+  if (!response.ok) throw new Error('开工清单读取失败')
+  return await response.json()
+}
+
+export async function dispatchStartWorkTask(values: {
+  '工序名称': string
+  '施工区域': string
+  '缺项类型': string
+  '缺项标识'?: string
+  '责任人'?: string
+  '备注说明'?: string
+}): Promise<ActionResult> {
+  const response = await request('/api/start-work/dispatch', {
+    method: 'POST',
+    body: JSON.stringify({ values }),
+  })
+  return await response.json()
+}
+
+export async function fetchReleaseReview(scheduleId: number): Promise<ReleaseReview> {
+  const response = await request(`/api/start-work/release/${scheduleId}`)
+  if (!response.ok) throw new Error('发布核验依据读取失败')
   return await response.json()
 }

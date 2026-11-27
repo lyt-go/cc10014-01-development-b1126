@@ -14,6 +14,9 @@ from app.seed import SEED_ROWS
 class Store:
     _lock = threading.RLock()
 
+    # 内部流转表：供跨模块联动使用，不作为独立业务模块出现在概览和模块列表里。
+    INTERNAL_TABLES = {"start_work_obstacle", "start_work_release"}
+
     def __init__(self) -> None:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
@@ -25,7 +28,7 @@ class Store:
 
     # ── 基础访问 ──
     def module_names(self) -> list[str]:
-        return sorted(self._tables)
+        return sorted(name for name in self._tables if name not in self.INTERNAL_TABLES)
 
     def rows(self, module: str) -> list[dict[str, Any]]:
         return self._tables.setdefault(module, [])

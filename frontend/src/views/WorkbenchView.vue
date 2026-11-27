@@ -15,6 +15,17 @@
       </div>
     </header>
 
+    <div v-if="meta.key === 'work_sequence'" class="obstacle-banner">
+      <span>安排补交底或补到岗前，先在开工障碍视图核验选中工序的前置、交底和工匠。</span>
+      <RouterLink class="link" to="/start-work-obstacle" data-testid="goto-obstacle">
+        打开开工障碍视图
+      </RouterLink>
+    </div>
+
+    <div v-if="meta.key === 'construction_schedule'" class="obstacle-banner">
+      <span>排期发布时用开工清单核验资格；发布后可按原核验依据复查现场条件。</span>
+    </div>
+
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
         <span class="stat-label">{{ item.label }}</span>
@@ -41,6 +52,7 @@
       <thead>
         <tr>
           <th v-for="column in meta.fields" :key="column">{{ column }}</th>
+          <th v-if="meta.key === 'construction_schedule'">开工待办</th>
           <th>当前状态</th>
           <th>可执行动作</th>
         </tr>
@@ -53,6 +65,15 @@
           :data-status="String(row.status)"
         >
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+          <td v-if="meta.key === 'construction_schedule'" data-testid="schedule-todo">
+            <template v-if="scheduleTodo(row).length">
+              <span class="todo-tag">{{ row.开工资格 || '缺项待补' }}</span>
+              <ul class="todo-list">
+                <li v-for="todo in scheduleTodo(row)" :key="todo">{{ todo }}</li>
+              </ul>
+            </template>
+            <span v-else>{{ row.开工资格 || '—' }}</span>
+          </td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
@@ -65,10 +86,28 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="meta.key === 'construction_schedule' && row.核验依据id"
+              class="link"
+              type="button"
+              :data-testid="`review-${row.id}`"
+              @click="openReleaseReview(row)"
+            >
+              查看核验依据
+            </button>
+            <button
+              v-if="meta.key === 'work_sequence'"
+              class="link"
+              type="button"
+              :data-testid="`obstacle-${row.id}`"
+              @click="openObstacle(row)"
+            >
+              开工清单
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
+          <td :colspan="meta.fields.length + (meta.key === 'construction_schedule' ? 3 : 2)" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
           </td>
         </tr>
@@ -91,6 +130,49 @@
       </form>
     </div>
 
+    <div v-if="releaseReview" class="modal-backdrop" data-testid="release-review-modal">
+      <section class="modal">
+        <h3>发布单核验依据复查</h3>
+        <p class="page-desc">
+          排期 #{{ releaseReview.排期id }} 于 {{ releaseReview.核验依据.核验时间 }} 发布；
+          {{ releaseReview.复查说明 }}
+        </p>
+        <p><strong>发布结论：</strong>{{ releaseReview.核验依据.结论 }}</p>
+        <template v-if="releaseReview.核验依据.迟到补签.length">
+          <h4>迟到补签</h4>
+          <ul class="review-list">
+            <li v-for="item in releaseReview.核验依据.迟到补签" :key="`late-${item.交底id}`">
+              交底#{{ item.交底id }}：{{ item.是否采纳 ? '已采纳' : '未采纳' }} —— {{ item.说明 }}
+            </li>
+          </ul>
+        </template>
+        <h4>发布时核验清单</h4>
+        <table class="data-table">
+          <thead>
+            <tr><th>类别</th><th>对象</th><th>核验状态</th><th>依据说明</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in releaseReview.核验依据.核验依据.清单" :key="`basis-${item.标识}`">
+              <td>{{ item.类型 }}</td>
+              <td>{{ item.名称 }}</td>
+              <td>{{ item.状态 }}</td>
+              <td>{{ item.说明 }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <h4>与当前状态差异</h4>
+        <p v-if="!releaseReview.差异.length" class="ok-text">当前状态与发布时依据一致。</p>
+        <ul v-else class="review-list">
+          <li v-for="item in releaseReview.差异" :key="`drift-${item.标识}`">
+            {{ item.名称 }}：{{ item.原核验状态 }} → {{ item.当前状态 }}
+          </li>
+        </ul>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="releaseReview = null">关闭</button>
+        </div>
+      </section>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
@@ -100,17 +182,21 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   createEntry,
   downloadEntries,
+  fetchReleaseReview,
   listEntries,
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import type { ReleaseReview } from '@/domain/startWorkObstacle'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+const router = useRouter()
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
@@ -119,6 +205,7 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const releaseReview = ref<ReleaseReview | null>(null)
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -163,6 +250,31 @@ async function runAction(action: string, row: EntryRow) {
   } catch (e) { errorMessage.value = e instanceof Error ? e.message : '操作失败' }
 }
 
+function openObstacle(row: EntryRow) {
+  void router.push({ path: '/start-work-obstacle', query: { id: String(row.id) } })
+}
+
+function scheduleTodo(row: EntryRow): string[] {
+  const raw = row.开工待办
+  if (Array.isArray(raw)) return raw.map((item) => String(item))
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed.map((item) => String(item)) : [raw]
+    } catch {
+      return [raw]
+    }
+  }
+  return []
+}
+
+async function openReleaseReview(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    releaseReview.value = await fetchReleaseReview(Number(row.id))
+  } catch (e) { errorMessage.value = e instanceof Error ? e.message : '核验依据读取失败' }
+}
+
 async function reload() {
   errorMessage.value = ''
   try {
@@ -180,4 +292,9 @@ onMounted(reload)
 .create-field { display:flex; flex-direction:column; gap:4px; margin-bottom:12px; }
 .create-field span { font-size:13px; color:var(--text-secondary,#4a5568); }
 .create-field input { padding:6px 8px; border:1px solid var(--border-color,#e2e8f0); border-radius:4px; font-size:13px; }
+.obstacle-banner { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:12px; padding:10px 12px; background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; font-size:13px; }
+.review-list { margin:6px 0 12px; padding-left:18px; font-size:13px; }
+.ok-text { color:#15803d; font-size:13px; }
+.todo-tag { display:inline-block; padding:2px 6px; border-radius:4px; background:#fef3c7; color:#92400e; font-size:12px; }
+.todo-list { margin:6px 0 0; padding-left:16px; font-size:12px; color:#b45309; }
 </style>

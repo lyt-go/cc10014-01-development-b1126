@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.start_work_obstacle import obstacle_service
 from app.store import store
 
 
@@ -17,25 +18,38 @@ class WorkSequenceService(BaseModuleService):
     ACTION_RULES = {"发布工序": "已发布", "开始施工": "施工中", "完成工序": "已完成"}
     NEGATIVE_ACTIONS = []
 
+    def action_resource_keys(self, entry_id: int, action: str, entry: dict[str, Any]) -> list[str]:
+        process = str(entry.get("工序名称") or "").strip()
+        return [f"开工流程:{process}"] if process else []
+
     def cross_module_verify(
         self, entry_id: int, action: str, entry: dict[str, Any]
     ) -> tuple[bool, str]:
         if action == "发布工序":
-            # 1. 检查前置工序是否已完成
+            region = entry.get("施工区域", "")
+            # 1. 检查前置工序是否已完成（只看同区域工序，避免同名工序互相放行）
             prereq = entry.get("前置工序", "")
             if prereq and prereq != "无":
-                matched = False
-                for row in store.rows("work_sequence"):
-                    if row.get("工序名称", "") == prereq and row.get("id") != entry_id:
-                        matched = True
-                        if row.get("status") != "已完成":
-                            return False, f"前置工序「{prereq}」尚未完成，当前状态「{row.get('status', '')}」"
-                        break
-                if not matched and prereq != "无":
+                candidates = [
+                    row for row in store.rows("work_sequence")
+                    if row.get("工序名称", "") == prereq and row.get("id") != entry_id
+                ]
+                same_region = [
+                    row for row in candidates
+                    if str(row.get("施工区域", "")).strip() == str(region).strip()
+                ]
+                chosen = same_region or candidates
+                if not chosen:
                     return False, f"前置工序「{prereq}」在系统中不存在"
-            # 2. 检查关联安全交底是否已签认
+                if not any(row.get("status") == "已完成" for row in chosen):
+                    current = "、".join(sorted({str(row.get("status", "")) for row in chosen}))
+                    return False, f"前置工序「{prereq}」尚未完成，当前状态「{current}」"
+            # 2. 检查关联安全交底是否已签认（同区域口径）
             process_name = entry.get("工序名称", "")
-            safety_records = store.query_by_field("safety_briefing", "交底工序", process_name)
+            safety_records = [
+                r for r in store.rows("safety_briefing")
+                if r.get("交底工序", "") == process_name and _region_ok(r, region)
+            ]
             if not safety_records:
                 return False, f"工序「{process_name}」缺少安全交底记录"
             unsigned = [r for r in safety_records if r.get("status") != "已签认"]
@@ -43,12 +57,23 @@ class WorkSequenceService(BaseModuleService):
                 return False, f"安全交底未完全签认，尚有{len(unsigned)}条待签认"
         if action == "开始施工":
             process_name = entry.get("工序名称", "")
-            # 检查工匠是否已到岗
-            craftsmen = store.query_by_field("craftsman_assign", "分配工序", process_name)
+            region = entry.get("施工区域", "")
+            # 检查工匠是否已到岗（同区域口径，避免同名工序跨区域误判）
+            craftsmen = [
+                c for c in store.rows("craftsman_assign")
+                if c.get("分配工序", "") == process_name and _region_ok(c, region)
+            ]
             if craftsmen and any(c.get("status") != "已到岗" for c in craftsmen):
                 return False, "该工序的工匠尚未全部到岗"
             # 检查关联排期是否已发布
-            schedules = store.query_by_field("construction_schedule", "计划工序", process_name)
+            schedules = [
+                s for s in store.rows("construction_schedule")
+                if s.get("计划工序", "") == process_name
+                and (
+                    not str(s.get("施工区域", "") or "").strip()
+                    or str(s.get("施工区域", "")).strip() == str(region or "").strip()
+                )
+            ]
             if schedules:
                 unreleased = [s for s in schedules if s.get("status") == "编制中"]
                 if unreleased:
@@ -61,6 +86,8 @@ class WorkSequenceService(BaseModuleService):
         effects = []
         if action == "完成工序":
             process_name = entry.get("工序名称", "")
+            # 前置工序完成后，办结等待它的开工补办事项
+            effects.extend(obstacle_service.on_work_completed(entry))
             # 工序完成后联动更新关联施工排期
             for sched in store.rows("construction_schedule"):
                 if sched.get("计划工序", "") == process_name:
@@ -86,3 +113,12 @@ class WorkSequenceService(BaseModuleService):
         ]
         base["completed"] = [r.get("工序名称") for r in all_rows if r.get("status") == "已完成"]
         return base
+
+
+def _region_ok(row: dict[str, Any], region: str) -> bool:
+    """交底记录未填区域视为通用记录，其它情况要求与工序同区域。"""
+    record_region = str(row.get("施工区域", "") or "").strip()
+    target = str(region or "").strip()
+    if not record_region:
+        return True
+    return record_region == target
